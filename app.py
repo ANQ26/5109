@@ -22,10 +22,16 @@ from src.simulation_engine import (
     SimulationResult,
     SimulationStepResult,
     run_simulation,
+    create_simulation_engine,
+    get_simulation_engine_factory,
 )
 from src.data_collector import mock_event_generator
-from src.agent_system import AgentFactory
-from src.opinion_engine import influence_calculator, tipping_point_detector
+from src.agent_system import AgentFactory, get_agent_factory
+from src.opinion_engine import (
+    get_influence_calculator,
+    get_tipping_point_detector,
+)
+from src.core import SeedManager
 from config import config
 
 st.set_page_config(
@@ -34,6 +40,12 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+if "simulation_seed" not in st.session_state:
+    st.session_state.simulation_seed = None
+
+if "last_used_seed" not in st.session_state:
+    st.session_state.last_used_seed = None
 
 SENTIMENT_COLORS = {
     "strong_oppose": "#DC2626",
@@ -378,6 +390,29 @@ def render_sidebar():
             help="仿真运行的总步骤数",
         )
         
+        st.subheader("🔧 高级设置")
+        
+        use_custom_seed = st.checkbox(
+            "使用固定种子（可复现）",
+            value=False,
+            help="启用后可以输入固定的随机种子，确保每次仿真结果一致",
+        )
+        
+        seed = None
+        if use_custom_seed:
+            seed_input = st.number_input(
+                "随机种子",
+                min_value=1,
+                max_value=2**31 - 1,
+                value=st.session_state.last_used_seed or 42,
+                help="固定的随机数种子，用于复现仿真结果",
+            )
+            seed = int(seed_input)
+            st.session_state.simulation_seed = seed
+        
+        if st.session_state.last_used_seed:
+            st.info(f"上次使用的种子: {st.session_state.last_used_seed}")
+        
         st.subheader("角色分布")
         
         col1, col2 = st.columns(2)
@@ -441,6 +476,7 @@ def render_sidebar():
             "max_steps": max_steps,
             "role_distribution": role_distribution,
             "use_preset": use_preset,
+            "seed": seed,
         }
 
 
@@ -499,7 +535,17 @@ def render_simulation_control(config: Dict):
     with col2:
         st.subheader("⚡ 快速预览")
         
-        preview_agents = AgentFactory.create_agents(count=config["num_agents"])
+        seed = config.get("seed")
+        role_distribution = config.get("role_distribution")
+        
+        if seed is not None:
+            SeedManager.reset_global(seed)
+        
+        agent_factory = get_agent_factory(
+            seed_manager=SeedManager.get_global(),
+            role_distribution=role_distribution,
+        )
+        preview_agents = agent_factory.create_agents(count=config["num_agents"])
         
         role_counts = {}
         for agent in preview_agents:
@@ -514,6 +560,9 @@ def render_simulation_control(config: Dict):
         st.dataframe(role_df, hide_index=True, use_container_width=True)
         
         st.metric("总智能体数", len(preview_agents))
+        
+        if seed is not None:
+            st.info(f"使用种子: {seed}")
     
     st.divider()
     
@@ -543,6 +592,10 @@ def render_simulation_control(config: Dict):
         st.session_state.step_history = []
         st.session_state.current_step_result = None
         
+        seed = config.get("seed")
+        if seed is not None:
+            st.session_state.last_used_seed = seed
+        
         events = []
         if selected_title != "随机生成":
             for preset in preset_events:
@@ -562,9 +615,10 @@ def render_simulation_control(config: Dict):
                     events = [event]
                     break
         
-        engine = SimulationEngine(
+        engine = create_simulation_engine(
             num_agents=config["num_agents"],
             max_steps=config["max_steps"],
+            seed=seed,
         )
         
         engine.setup(initial_events=events if events else None)

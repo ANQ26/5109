@@ -1,7 +1,12 @@
-import json
 import re
-from typing import Optional, Dict, Any
+import time
+import asyncio
+import threading
+from typing import Optional, List, Dict, Any, Tuple, Awaitable
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from collections import deque
+from datetime import datetime
 
 try:
     from openai import OpenAI, APIError, APIConnectionError, RateLimitError
@@ -9,17 +14,133 @@ try:
 except ImportError:
     HAS_OPENAI = False
 
-from config import config
 from src.models import Agent, Event, Sentiment, SocialRole
+from src.core import (
+    TypeValidator,
+    ValidationError,
+    logger,
+    safe_execute,
+    timed_execution,
+)
+from config import config
+
+
+@dataclass
+class RateLimitState:
+    max_per_minute: int = 60
+    max_per_day: int = 10000
+    
+    requests_this_minute: int = 0
+    requests_today: int = 0
+    minute_start_time: float = field(default_factory=time.time)
+    day_start_time: float = field(default_factory=time.time)
+    
+    request_history: deque = field(default_factory=lambda: deque(maxlen=1000))
+    
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+    
+    def can_make_request(self) -> bool:
+        with self._lock:
+            now = time.time()
+            
+            minute_elapsed = now - self.minute_start_time
+            if minute_elapsed >= 60:
+                self.requests_this_minute = 0
+                self.minute_start_time = now
+            
+            day_elapsed = now - self.day_start_time
+            if day_elapsed >= 86400:
+                self.requests_today = 0
+                self.day_start_time = now
+            
+            if self.requests_this_minute >= self.max_per_minute:
+                return False
+            
+            if self.requests_today >= self.max_per_day:
+                return False
+            
+            return True
+    
+    def record_request(self, success: bool = True):
+        with self._lock:
+            now = time.time()
+            self.requests_this_minute += 1
+            self.requests_today += 1
+            self.request_history.append({
+                "time": now,
+                "success": success,
+            })
+    
+    def get_wait_time_seconds(self) -> float:
+        with self._lock:
+            if self.requests_this_minute < self.max_per_minute:
+                return 0
+            
+            minute_elapsed = time.time() - self.minute_start_time
+            if minute_elapsed < 60:
+                return 60 - minute_elapsed
+            
+            return 1.0
+    
+    def get_statistics(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "max_per_minute": self.max_per_minute,
+                "max_per_day": self.max_per_day,
+                "requests_this_minute": self.requests_this_minute,
+                "requests_today": self.requests_today,
+                "minute_remaining": max(0, 60 - (time.time() - self.minute_start_time)),
+                "history_count": len(self.request_history),
+            }
+
+
+@dataclass
+class RetryConfig:
+    max_retries: int = 3
+    initial_delay: float = 1.0
+    max_delay: float = 30.0
+    backoff_factor: float = 2.0
+    jitter: bool = True
+    
+    retryable_exceptions: Tuple[type, ...] = field(
+        default_factory=lambda: (APIError, APIConnectionError, RateLimitError)
+    )
 
 
 class BaseLLMService(ABC):
+    def __init__(
+        self,
+        rate_limit_state: Optional[RateLimitState] = None,
+        retry_config: Optional[RetryConfig] = None,
+    ):
+        self._rate_limit = rate_limit_state or RateLimitState(
+            max_per_minute=config.openai.rate_limit_per_minute,
+            max_per_day=config.openai.rate_limit_per_day,
+        )
+        self._retry_config = retry_config or RetryConfig(
+            max_retries=config.openai.max_retries,
+            initial_delay=config.openai.retry_delay,
+        )
+        
+        self._request_counter = 0
+        self._error_counter = 0
+        self._lock = threading.Lock()
+    
     @abstractmethod
     def generate_opinion(
         self,
         agent: Agent,
         event: Event,
-        context: Optional[str] = None
+        context: Optional[str] = None,
+    ) -> Sentiment:
+        pass
+    
+    @abstractmethod
+    async def generate_opinion_async(
+        self,
+        agent: Agent,
+        event: Event,
+        context: Optional[str] = None,
     ) -> Sentiment:
         pass
     
@@ -28,20 +149,187 @@ class BaseLLMService(ABC):
         self,
         speaker: Agent,
         listener: Agent,
-        topic: str
+        topic: str,
+    ) -> Dict[str, Any]:
+        pass
+    
+    @abstractmethod
+    async def simulate_interaction_async(
+        self,
+        speaker: Agent,
+        listener: Agent,
+        topic: str,
     ) -> Dict[str, Any]:
         pass
     
     @abstractmethod
     def analyze_event_impact(
         self,
-        event: Event
+        event: Event,
     ) -> Dict[str, Any]:
         pass
+    
+    def _wait_for_rate_limit(self):
+        if not config.openai.enable_rate_limiting:
+            return
+        
+        wait_attempts = 0
+        max_wait_attempts = 10
+        
+        while not self._rate_limit.can_make_request() and wait_attempts < max_wait_attempts:
+            wait_time = self._rate_limit.get_wait_time_seconds()
+            logger.warning(
+                f"Rate limit reached. Waiting {wait_time:.1f} seconds. "
+                f"Stats: {self._rate_limit.get_statistics()}"
+            )
+            time.sleep(min(wait_time + 0.1, 5.0))
+            wait_attempts += 1
+        
+        if wait_attempts >= max_wait_attempts:
+            logger.error("Rate limit wait timeout exceeded")
+    
+    def _execute_with_retry(
+        self,
+        func,
+        *args,
+        **kwargs,
+    ) -> Any:
+        retries = 0
+        last_exception = None
+        
+        while retries <= self._retry_config.max_retries:
+            try:
+                self._wait_for_rate_limit()
+                
+                with self._lock:
+                    self._request_counter += 1
+                
+                result = func(*args, **kwargs)
+                
+                self._rate_limit.record_request(success=True)
+                return result
+                
+            except self._retry_config.retryable_exceptions as e:
+                last_exception = e
+                retries += 1
+                
+                with self._lock:
+                    self._error_counter += 1
+                
+                if retries > self._retry_config.max_retries:
+                    logger.error(
+                        f"Max retries ({self._retry_config.max_retries}) exceeded. "
+                        f"Last error: {str(e)}"
+                    )
+                    raise
+                
+                delay = self._calculate_retry_delay(retries)
+                
+                logger.warning(
+                    f"Request failed (attempt {retries}/{self._retry_config.max_retries}). "
+                    f"Retrying in {delay:.2f}s. Error: {str(e)}"
+                )
+                
+                time.sleep(delay)
+            
+            except Exception as e:
+                with self._lock:
+                    self._error_counter += 1
+                logger.error(f"Non-retryable error: {str(e)}", exc_info=True)
+                raise
+        
+        raise last_exception or RuntimeError("Retry loop completed without result")
+    
+    async def _execute_with_retry_async(
+        self,
+        func: Awaitable,
+        *args,
+        **kwargs,
+    ) -> Any:
+        retries = 0
+        last_exception = None
+        
+        while retries <= self._retry_config.max_retries:
+            try:
+                while not self._rate_limit.can_make_request():
+                    wait_time = self._rate_limit.get_wait_time_seconds()
+                    logger.warning(
+                        f"Rate limit reached. Waiting {wait_time:.1f} seconds (async)."
+                    )
+                    await asyncio.sleep(min(wait_time + 0.1, 5.0))
+                
+                with self._lock:
+                    self._request_counter += 1
+                
+                result = await func(*args, **kwargs)
+                
+                self._rate_limit.record_request(success=True)
+                return result
+                
+            except self._retry_config.retryable_exceptions as e:
+                last_exception = e
+                retries += 1
+                
+                with self._lock:
+                    self._error_counter += 1
+                
+                if retries > self._retry_config.max_retries:
+                    logger.error(
+                        f"Max retries ({self._retry_config.max_retries}) exceeded (async). "
+                        f"Last error: {str(e)}"
+                    )
+                    raise
+                
+                delay = self._calculate_retry_delay(retries)
+                
+                logger.warning(
+                    f"Async request failed (attempt {retries}/{self._retry_config.max_retries}). "
+                    f"Retrying in {delay:.2f}s. Error: {str(e)}"
+                )
+                
+                await asyncio.sleep(delay)
+            
+            except Exception as e:
+                with self._lock:
+                    self._error_counter += 1
+                logger.error(f"Non-retryable async error: {str(e)}", exc_info=True)
+                raise
+        
+        raise last_exception or RuntimeError("Async retry loop completed without result")
+    
+    def _calculate_retry_delay(self, attempt: int) -> float:
+        cfg = self._retry_config
+        
+        delay = cfg.initial_delay * (cfg.backoff_factor ** (attempt - 1))
+        delay = min(delay, cfg.max_delay)
+        
+        if cfg.jitter:
+            import random
+            delay = delay * (0.5 + random.random())
+        
+        return delay
+    
+    def get_statistics(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "total_requests": self._request_counter,
+                "total_errors": self._error_counter,
+                "error_rate": (
+                    self._error_counter / self._request_counter
+                    if self._request_counter > 0 else 0.0
+                ),
+                "rate_limit": self._rate_limit.get_statistics(),
+            }
 
 
 class MockLLMService(BaseLLMService):
-    def __init__(self):
+    def __init__(
+        self,
+        rate_limit_state: Optional[RateLimitState] = None,
+        retry_config: Optional[RetryConfig] = None,
+    ):
+        super().__init__(rate_limit_state, retry_config)
+        
         self.opinion_weights = {
             SocialRole.ORDINARY_CITIZEN: {
                 "support": 0.3,
@@ -74,94 +362,139 @@ class MockLLMService(BaseLLMService):
                 "oppose": 0.55,
             },
         }
+        
+        self._rng_seed = int(time.time() * 1000) % (2**31 - 1)
+        logger.info("MockLLMService initialized (no API key required)")
+    
+    def _get_random(self) -> float:
+        self._rng_seed = (self._rng_seed * 1103515245 + 12345) & 0x7FFFFFFF
+        return self._rng_seed / 0x7FFFFFFF
+    
+    def _get_choice(self, population: list, weights: Optional[list] = None):
+        if weights:
+            total = sum(weights)
+            r = self._get_random() * total
+            
+            cumulative = 0
+            for i, w in enumerate(weights):
+                cumulative += w
+                if cumulative >= r:
+                    return population[i]
+            
+            return population[-1]
+        else:
+            idx = int(self._get_random() * len(population))
+            return population[idx]
     
     def generate_opinion(
         self,
         agent: Agent,
         event: Event,
-        context: Optional[str] = None
+        context: Optional[str] = None,
     ) -> Sentiment:
-        import numpy as np
+        def _generate():
+            base_weights = self.opinion_weights.get(
+                agent.role,
+                self.opinion_weights[SocialRole.ORDINARY_CITIZEN],
+            )
+            
+            event_bias = event.sentiment_bias.value
+            trust_factor = agent.personality.trust_media
+            
+            adjusted_weights = base_weights.copy()
+            
+            if event_bias > 0:
+                adjusted_weights["support"] *= (1 + event_bias * 0.2 * trust_factor)
+                adjusted_weights["oppose"] *= (1 - event_bias * 0.1 * trust_factor)
+            elif event_bias < 0:
+                adjusted_weights["support"] *= (1 - abs(event_bias) * 0.1 * trust_factor)
+                adjusted_weights["oppose"] *= (1 + abs(event_bias) * 0.2 * trust_factor)
+            
+            total = sum(adjusted_weights.values())
+            normalized = {k: v / total for k, v in adjusted_weights.items()}
+            
+            rand = self._get_random()
+            cumulative = 0
+            
+            for sentiment_str, weight in normalized.items():
+                cumulative += weight
+                if rand <= cumulative:
+                    if sentiment_str == "support":
+                        return Sentiment.SUPPORT if self._get_random() < 0.7 else Sentiment.STRONG_SUPPORT
+                    elif sentiment_str == "oppose":
+                        return Sentiment.OPPOSE if self._get_random() < 0.7 else Sentiment.STRONG_OPPOSE
+                    else:
+                        return Sentiment.NEUTRAL
+            
+            return Sentiment.NEUTRAL
         
-        base_weights = self.opinion_weights.get(agent.role, self.opinion_weights[SocialRole.ORDINARY_CITIZEN])
-        
-        event_bias = event.sentiment_bias.value
-        trust_factor = agent.personality.trust_media
-        
-        adjusted_weights = base_weights.copy()
-        
-        if event_bias > 0:
-            adjusted_weights["support"] *= (1 + event_bias * 0.2 * trust_factor)
-            adjusted_weights["oppose"] *= (1 - event_bias * 0.1 * trust_factor)
-        elif event_bias < 0:
-            adjusted_weights["support"] *= (1 - abs(event_bias) * 0.1 * trust_factor)
-            adjusted_weights["oppose"] *= (1 + abs(event_bias) * 0.2 * trust_factor)
-        
-        total = sum(adjusted_weights.values())
-        normalized = {k: v / total for k, v in adjusted_weights.items()}
-        
-        rand = np.random.random()
-        cumulative = 0
-        
-        for sentiment_str, weight in normalized.items():
-            cumulative += weight
-            if rand <= cumulative:
-                if sentiment_str == "support":
-                    return Sentiment.SUPPORT if np.random.random() < 0.7 else Sentiment.STRONG_SUPPORT
-                elif sentiment_str == "oppose":
-                    return Sentiment.OPPOSE if np.random.random() < 0.7 else Sentiment.STRONG_OPPOSE
-                else:
-                    return Sentiment.NEUTRAL
-        
-        return Sentiment.NEUTRAL
+        return self._execute_with_retry(_generate)
+    
+    async def generate_opinion_async(
+        self,
+        agent: Agent,
+        event: Event,
+        context: Optional[str] = None,
+    ) -> Sentiment:
+        await asyncio.sleep(0)
+        return self.generate_opinion(agent, event, context)
     
     def simulate_interaction(
         self,
         speaker: Agent,
         listener: Agent,
-        topic: str
+        topic: str,
     ) -> Dict[str, Any]:
-        import numpy as np
-        
-        speaker_influence = speaker.get_influence_multiplier()
-        listener_openness = listener.personality.openness
-        
-        influence_prob = min(0.9, speaker_influence * listener_openness * 0.3)
-        
-        if np.random.random() < influence_prob:
-            opinion_shift = speaker.current_opinion.value - listener.current_opinion.value
-            shift_magnitude = min(1, abs(opinion_shift) // 2)
+        def _simulate():
+            speaker_influence = speaker.get_influence_multiplier()
+            listener_openness = listener.personality.openness
             
-            if opinion_shift > 0:
-                new_opinion_value = min(2, listener.current_opinion.value + shift_magnitude)
-            elif opinion_shift < 0:
-                new_opinion_value = max(-2, listener.current_opinion.value - shift_magnitude)
-            else:
-                new_opinion_value = listener.current_opinion.value
+            influence_prob = min(0.9, speaker_influence * listener_openness * 0.3)
+            
+            if self._get_random() < influence_prob:
+                opinion_shift = speaker.current_opinion.value - listener.current_opinion.value
+                shift_magnitude = min(1, abs(opinion_shift) // 2)
+                
+                if opinion_shift > 0:
+                    new_opinion_value = min(2, listener.current_opinion.value + shift_magnitude)
+                elif opinion_shift < 0:
+                    new_opinion_value = max(-2, listener.current_opinion.value - shift_magnitude)
+                else:
+                    new_opinion_value = listener.current_opinion.value
+                
+                return {
+                    "interaction_occurred": True,
+                    "listener_new_opinion": Sentiment(new_opinion_value),
+                    "influence_score": speaker_influence,
+                    "shift_magnitude": shift_magnitude,
+                }
             
             return {
-                "interaction_occurred": True,
-                "listener_new_opinion": Sentiment(new_opinion_value),
+                "interaction_occurred": False,
+                "listener_new_opinion": listener.current_opinion,
                 "influence_score": speaker_influence,
-                "shift_magnitude": shift_magnitude,
+                "shift_magnitude": 0,
             }
         
-        return {
-            "interaction_occurred": False,
-            "listener_new_opinion": listener.current_opinion,
-            "influence_score": speaker_influence,
-            "shift_magnitude": 0,
-        }
+        return self._execute_with_retry(_simulate)
+    
+    async def simulate_interaction_async(
+        self,
+        speaker: Agent,
+        listener: Agent,
+        topic: str,
+    ) -> Dict[str, Any]:
+        await asyncio.sleep(0)
+        return self.simulate_interaction(speaker, listener, topic)
     
     def analyze_event_impact(
         self,
-        event: Event
+        event: Event,
     ) -> Dict[str, Any]:
         base_reach = event.reach_estimate or 1000
         media_coverage = event.media_coverage
         
         estimated_reach = int(base_reach * (0.5 + media_coverage * 0.5))
-        
         contagion_potential = min(1.0, media_coverage * 0.7 + 0.3)
         
         sentiment_bias = event.sentiment_bias.value
@@ -182,21 +515,51 @@ class MockLLMService(BaseLLMService):
 
 
 class OpenAILLMService(BaseLLMService):
-    def __init__(self):
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        api_base: Optional[str] = None,
+        rate_limit_state: Optional[RateLimitState] = None,
+        retry_config: Optional[RetryConfig] = None,
+    ):
+        super().__init__(rate_limit_state, retry_config)
+        
         if not HAS_OPENAI:
             raise ImportError("OpenAI package not installed. Install with: pip install openai")
         
-        self.client = OpenAI(
-            api_key=config.openai.api_key,
-            base_url=config.openai.api_base,
+        self._api_key = api_key or config.openai.api_key
+        self._model = model or config.openai.model
+        self._api_base = api_base or config.openai.api_base
+        
+        if not self._api_key:
+            raise ValueError("OpenAI API key is required")
+        
+        self._client = OpenAI(
+            api_key=self._api_key,
+            base_url=self._api_base,
+            timeout=config.openai.request_timeout,
         )
-        self.model = config.openai.model
+        
+        self._async_client: Optional[Any] = None
+        
+        try:
+            from openai import AsyncOpenAI
+            self._async_client = AsyncOpenAI(
+                api_key=self._api_key,
+                base_url=self._api_base,
+                timeout=config.openai.request_timeout,
+            )
+        except ImportError:
+            logger.warning("AsyncOpenAI not available, async calls will use sync wrapper")
+        
+        logger.info(f"OpenAILLMService initialized with model: {self._model}")
     
     def _build_opinion_prompt(
         self,
         agent: Agent,
         event: Event,
-        context: Optional[str]
+        context: Optional[str],
     ) -> str:
         role_desc = {
             SocialRole.ORDINARY_CITIZEN: "一位普通市民，关注日常生活和社会事件，有自己的判断但也容易受到外界影响",
@@ -269,7 +632,7 @@ class OpenAILLMService(BaseLLMService):
         self,
         speaker: Agent,
         listener: Agent,
-        topic: str
+        topic: str,
     ) -> str:
         sentiment_desc = {
             Sentiment.STRONG_OPPOSE: "强烈反对",
@@ -384,13 +747,13 @@ class OpenAILLMService(BaseLLMService):
         self,
         agent: Agent,
         event: Event,
-        context: Optional[str] = None
+        context: Optional[str] = None,
     ) -> Sentiment:
         prompt = self._build_opinion_prompt(agent, event, context)
         
-        try:
-            response = self.client.chat.completions.create(
-                model=self.model,
+        def _call_api():
+            response = self._client.chat.completions.create(
+                model=self._model,
                 messages=[
                     {
                         "role": "system",
@@ -401,33 +764,69 @@ class OpenAILLMService(BaseLLMService):
                         "content": prompt,
                     },
                 ],
-                temperature=0.7,
-                max_tokens=300,
+                temperature=config.openai.temperature,
+                max_tokens=config.openai.max_tokens,
             )
             
             assistant_message = response.choices[0].message.content
             return self._parse_sentiment_response(assistant_message)
         
-        except (APIError, APIConnectionError, RateLimitError) as e:
-            print(f"OpenAI API error: {e}, falling back to mock service")
-            mock = MockLLMService()
-            return mock.generate_opinion(agent, event, context)
+        try:
+            return self._execute_with_retry(_call_api)
         except Exception as e:
-            print(f"Unexpected error: {e}, falling back to mock service")
+            logger.error(f"OpenAI generate_opinion failed, falling back to mock: {e}")
             mock = MockLLMService()
             return mock.generate_opinion(agent, event, context)
+    
+    async def generate_opinion_async(
+        self,
+        agent: Agent,
+        event: Event,
+        context: Optional[str] = None,
+    ) -> Sentiment:
+        if self._async_client is None:
+            return self.generate_opinion(agent, event, context)
+        
+        prompt = self._build_opinion_prompt(agent, event, context)
+        
+        async def _call_api():
+            response = await self._async_client.chat.completions.create(
+                model=self._model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "你是一个社会行为模拟专家，擅长模拟不同社会角色在面对各种事件时的思考和反应。请严格按照要求的格式输出。",
+                    },
+                    {
+                        "role": "user",
+                        "content": prompt,
+                    },
+                ],
+                temperature=config.openai.temperature,
+                max_tokens=config.openai.max_tokens,
+            )
+            
+            assistant_message = response.choices[0].message.content
+            return self._parse_sentiment_response(assistant_message)
+        
+        try:
+            return await self._execute_with_retry_async(_call_api)
+        except Exception as e:
+            logger.error(f"OpenAI generate_opinion_async failed, falling back to mock: {e}")
+            mock = MockLLMService()
+            return await mock.generate_opinion_async(agent, event, context)
     
     def simulate_interaction(
         self,
         speaker: Agent,
         listener: Agent,
-        topic: str
+        topic: str,
     ) -> Dict[str, Any]:
         prompt = self._build_interaction_prompt(speaker, listener, topic)
         
-        try:
-            response = self.client.chat.completions.create(
-                model=self.model,
+        def _call_api():
+            response = self._client.chat.completions.create(
+                model=self._model,
                 messages=[
                     {
                         "role": "system",
@@ -447,33 +846,101 @@ class OpenAILLMService(BaseLLMService):
             result["influence_score"] = speaker.get_influence_multiplier()
             return result
         
-        except (APIError, APIConnectionError, RateLimitError) as e:
-            print(f"OpenAI API error: {e}, falling back to mock service")
-            mock = MockLLMService()
-            return mock.simulate_interaction(speaker, listener, topic)
+        try:
+            return self._execute_with_retry(_call_api)
         except Exception as e:
-            print(f"Unexpected error: {e}, falling back to mock service")
+            logger.error(f"OpenAI simulate_interaction failed, falling back to mock: {e}")
             mock = MockLLMService()
             return mock.simulate_interaction(speaker, listener, topic)
     
+    async def simulate_interaction_async(
+        self,
+        speaker: Agent,
+        listener: Agent,
+        topic: str,
+    ) -> Dict[str, Any]:
+        if self._async_client is None:
+            return self.simulate_interaction(speaker, listener, topic)
+        
+        prompt = self._build_interaction_prompt(speaker, listener, topic)
+        
+        async def _call_api():
+            response = await self._async_client.chat.completions.create(
+                model=self._model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "你是一个社会互动模拟专家，擅长模拟不同角色之间的观点传播和影响过程。请严格按照要求的格式输出。",
+                    },
+                    {
+                        "role": "user",
+                        "content": prompt,
+                    },
+                ],
+                temperature=0.8,
+                max_tokens=200,
+            )
+            
+            assistant_message = response.choices[0].message.content
+            result = self._parse_interaction_response(assistant_message, listener)
+            result["influence_score"] = speaker.get_influence_multiplier()
+            return result
+        
+        try:
+            return await self._execute_with_retry_async(_call_api)
+        except Exception as e:
+            logger.error(f"OpenAI simulate_interaction_async failed, falling back to mock: {e}")
+            mock = MockLLMService()
+            return await mock.simulate_interaction_async(speaker, listener, topic)
+    
     def analyze_event_impact(
         self,
-        event: Event
+        event: Event,
     ) -> Dict[str, Any]:
         mock = MockLLMService()
         return mock.analyze_event_impact(event)
 
 
+_llm_instance: Optional[BaseLLMService] = None
+_llm_lock = threading.Lock()
+
+
 def get_llm_service() -> BaseLLMService:
-    if config.openai.api_key and HAS_OPENAI:
+    global _llm_instance
+    
+    with _llm_lock:
+        if _llm_instance is not None:
+            return _llm_instance
+        
+        if config.openai.api_key and HAS_OPENAI:
+            try:
+                _llm_instance = OpenAILLMService()
+                logger.info("Initialized OpenAI LLM service")
+                return _llm_instance
+            except Exception as e:
+                logger.warning(f"Could not initialize OpenAI service: {e}, using mock service")
+        
+        _llm_instance = MockLLMService()
+        logger.info("Initialized Mock LLM service (no API key required)")
+        return _llm_instance
+
+
+def reset_llm_service():
+    global _llm_instance
+    with _llm_lock:
+        _llm_instance = None
+        logger.info("LLM service reset")
+
+
+def create_llm_service(
+    use_openai: bool = True,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+) -> BaseLLMService:
+    if use_openai and (api_key or config.openai.api_key):
         try:
-            return OpenAILLMService()
+            return OpenAILLMService(api_key=api_key, model=model)
         except Exception as e:
-            print(f"Could not initialize OpenAI service: {e}, using mock service")
-            return MockLLMService()
-    else:
-        print("Using mock LLM service (no OpenAI API key configured)")
-        return MockLLMService()
-
-
-llm_service = get_llm_service()
+            logger.warning(f"Could not create OpenAI service: {e}")
+    
+    return MockLLMService()
