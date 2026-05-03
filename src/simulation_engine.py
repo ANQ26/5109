@@ -36,10 +36,57 @@ from src.opinion_engine import (
 )
 from src.data_collector import mock_event_generator
 from src.llm_service import get_llm_service, BaseLLMService
+from src.propagation_tracker import (
+    PropagationTracker,
+    PropagatorType,
+    get_propagation_tracker,
+)
+from src.event_coupling import (
+    EventCouplingEngine,
+    get_event_coupling_engine,
+    CoupledEvent,
+    EventPriority,
+)
+from src.emotion_contagion import (
+    EmotionContagionModel,
+    get_emotion_contagion_model,
+    ContagionState,
+)
 from config import config
 
 if TYPE_CHECKING:
     from config import SimulationConfig
+    from src.propagation_tracker import PropagationPath
+    from src.emotion_contagion import ContagionSnapshot
+
+
+@dataclass
+class EnhancedSimulationResult:
+    base_result: SimulationResult
+    
+    propagation_paths: List["PropagationPath"] = field(default_factory=list)
+    contagion_snapshots: List["ContagionSnapshot"] = field(default_factory=list)
+    
+    coupling_summary: Dict[str, Any] = field(default_factory=dict)
+    
+    tipping_point_traces: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    
+    polarization_trend: List[Tuple[int, float, Optional[str]]] = field(default_factory=list)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        result = self.base_result.final_summary.copy()
+        result["enhanced"] = {
+            "propagation_path_count": len(self.propagation_paths),
+            "contagion_snapshot_count": len(self.contagion_snapshots),
+            "has_coupling_data": len(self.coupling_summary) > 0,
+            "tipping_point_trace_count": len(self.tipping_point_traces),
+            "polarization_trend_length": len(self.polarization_trend),
+        }
+        
+        if self.polarization_trend:
+            result["enhanced"]["final_polarization_index"] = self.polarization_trend[-1][1]
+        
+        return result
 
 
 @dataclass
@@ -52,6 +99,8 @@ class SimulationResult:
     final_summary: Dict
     seed_used: Optional[int] = None
     execution_time_seconds: float = 0.0
+    
+    enhanced_data: Optional[EnhancedSimulationResult] = None
 
 
 @dataclass
@@ -95,6 +144,14 @@ class SimulationEngineFactory(BaseFactory):
         influence_calculator: Optional[InfluenceCalculator] = None,
         tipping_point_detector: Optional[TippingPointDetector] = None,
         llm_service: Optional[BaseLLMService] = None,
+        
+        propagation_tracker: Optional[PropagationTracker] = None,
+        event_coupling_engine: Optional[EventCouplingEngine] = None,
+        emotion_contagion_model: Optional[EmotionContagionModel] = None,
+        
+        enable_propagation_tracking: bool = True,
+        enable_event_coupling: bool = False,
+        enable_emotion_contagion: bool = True,
     ) -> "SimulationEngine":
         cfg = config.simulation
         
@@ -134,11 +191,22 @@ class SimulationEngineFactory(BaseFactory):
             influence_calculator=influence_calculator,
             tipping_point_detector=tipping_point_detector,
             llm_service=llm_service,
+            
+            propagation_tracker=propagation_tracker,
+            event_coupling_engine=event_coupling_engine,
+            emotion_contagion_model=emotion_contagion_model,
+            
+            enable_propagation_tracking=enable_propagation_tracking,
+            enable_event_coupling=enable_event_coupling,
+            enable_emotion_contagion=enable_emotion_contagion,
         )
         
         logger.info(
             f"Created SimulationEngine: agents={num_agents}, "
-            f"steps={max_steps}, seed={self.seed.get_seed()}"
+            f"steps={max_steps}, seed={self.seed.get_seed()}, "
+            f"propagation_tracking={enable_propagation_tracking}, "
+            f"event_coupling={enable_event_coupling}, "
+            f"emotion_contagion={enable_emotion_contagion}"
         )
         
         return engine
@@ -194,6 +262,14 @@ class SimulationEngine:
         influence_calculator: Optional[InfluenceCalculator] = None,
         tipping_point_detector: Optional[TippingPointDetector] = None,
         llm_service: Optional[BaseLLMService] = None,
+        
+        propagation_tracker: Optional[PropagationTracker] = None,
+        event_coupling_engine: Optional[EventCouplingEngine] = None,
+        emotion_contagion_model: Optional[EmotionContagionModel] = None,
+        
+        enable_propagation_tracking: bool = True,
+        enable_event_coupling: bool = False,
+        enable_emotion_contagion: bool = True,
     ):
         self._num_agents = TypeValidator.validate_int(
             num_agents, min_val=1, field_name="num_agents"
@@ -217,6 +293,14 @@ class SimulationEngine:
         )
         self._llm_service = llm_service or get_llm_service()
         
+        self._enable_propagation_tracking = enable_propagation_tracking
+        self._enable_event_coupling = enable_event_coupling
+        self._enable_emotion_contagion = enable_emotion_contagion
+        
+        self._propagation_tracker = propagation_tracker
+        self._event_coupling_engine = event_coupling_engine
+        self._emotion_contagion_model = emotion_contagion_model
+        
         self._state: Optional[SimulationState] = None
         self._agents: List[Agent] = []
         self._events: List[Event] = []
@@ -237,9 +321,14 @@ class SimulationEngine:
         self._start_time: Optional[datetime] = None
         self._execution_time: float = 0.0
         
+        self._agent_opinion_history: Dict[str, List[Tuple[int, Sentiment]]] = {}
+        
         logger.info(
             f"SimulationEngine initialized: agents={self._num_agents}, "
-            f"max_steps={self._max_steps}, seed={self._seed_used}"
+            f"max_steps={self._max_steps}, seed={self._seed_used}, "
+            f"propagation_tracking={enable_propagation_tracking}, "
+            f"event_coupling={enable_event_coupling}, "
+            f"emotion_contagion={enable_emotion_contagion}"
         )
     
     @property
@@ -283,6 +372,10 @@ class SimulationEngine:
                 self._agent_factory = AgentFactory(seed_manager=self._seed)
             self._agents = self._agent_factory.create_agents(count=self._num_agents)
         
+        self._agent_opinion_history.clear()
+        for agent in self._agents:
+            self._agent_opinion_history[agent.id] = [(0, agent.current_opinion)]
+        
         self._network_builder = SocialNetworkBuilder(
             self._agents, seed_manager=self._seed
         )
@@ -295,6 +388,32 @@ class SimulationEngine:
             self._events = copy.deepcopy(initial_events)
         else:
             self._events = mock_event_generator.generate_events(count=2)
+        
+        if self._enable_event_coupling and self._event_coupling_engine is None:
+            self._event_coupling_engine = EventCouplingEngine(
+                seed_manager=self._seed,
+                max_events=len(self._events) + 10,
+            )
+            for i, event in enumerate(self._events):
+                self._event_coupling_engine.add_event(
+                    event,
+                    scheduled_step=i,
+                    priority=EventPriority.HIGH if i == 0 else EventPriority.MEDIUM,
+                )
+            logger.info(f"Event coupling engine initialized with {len(self._events)} events")
+        
+        if self._enable_emotion_contagion and self._emotion_contagion_model is None:
+            self._emotion_contagion_model = EmotionContagionModel(
+                seed_manager=self._seed,
+            )
+            self._emotion_contagion_model.initialize_agents(self._agents)
+            logger.info("Emotion contagion model initialized")
+        
+        if self._enable_propagation_tracking and self._propagation_tracker is None:
+            self._propagation_tracker = PropagationTracker(
+                seed_manager=self._seed,
+            )
+            logger.info("Propagation tracker initialized")
         
         self._interaction_engine = AgentInteractionEngine(
             self._agents,
@@ -322,6 +441,9 @@ class SimulationEngine:
             spread_rate=0.0,
         )
         self._state.add_snapshot(initial_snapshot)
+        
+        if self._enable_emotion_contagion and self._emotion_contagion_model:
+            self._emotion_contagion_model.take_snapshot(0, self._agents)
         
         setup_duration = time.perf_counter() - setup_start
         logger.info(
@@ -352,10 +474,14 @@ class SimulationEngine:
             step = self._state.current_step
         
         events_processed = 0
-        if step <= len(self._events):
-            event_index = step - 1
-            if event_index < len(self._events):
-                event = self._events[event_index]
+        events_to_process = []
+        
+        if self._enable_event_coupling and self._event_coupling_engine:
+            context = self._build_context_for_coupling(step)
+            events_to_process = self._event_coupling_engine.get_events_for_step(
+                step, context
+            )
+            for event in events_to_process:
                 if self._interaction_engine:
                     exposed = safe_execute(
                         self._interaction_engine.process_event_exposure,
@@ -364,7 +490,27 @@ class SimulationEngine:
                         default_return=0,
                         log_error=True,
                     )
-                    events_processed = 1
+                    events_processed += 1
+                    
+                    if self._enable_propagation_tracking and self._propagation_tracker:
+                        self._track_event_propagation(event, step)
+        else:
+            if step <= len(self._events):
+                event_index = step - 1
+                if event_index < len(self._events):
+                    event = self._events[event_index]
+                    if self._interaction_engine:
+                        exposed = safe_execute(
+                            self._interaction_engine.process_event_exposure,
+                            event,
+                            step,
+                            default_return=0,
+                            log_error=True,
+                        )
+                        events_processed = 1
+                        
+                        if self._enable_propagation_tracking and self._propagation_tracker:
+                            self._track_event_propagation(event, step)
         
         interactions = []
         if self._interaction_engine:
@@ -376,6 +522,38 @@ class SimulationEngine:
                 log_error=True,
             )
             self._all_interactions.extend(interactions)
+            
+            for interaction in interactions:
+                self._process_interaction_for_enhanced_features(interaction, step)
+        
+        for agent in self._agents:
+            history = self._agent_opinion_history.get(agent.id, [])
+            if not history or history[-1][1] != agent.current_opinion:
+                if agent.id not in self._agent_opinion_history:
+                    self._agent_opinion_history[agent.id] = []
+                self._agent_opinion_history[agent.id].append((step, agent.current_opinion))
+        
+        if self._enable_emotion_contagion and self._emotion_contagion_model:
+            for interaction in interactions:
+                speaker = self._find_agent_by_id(interaction.get("speaker_id", ""))
+                listener = self._find_agent_by_id(interaction.get("listener_id", ""))
+                
+                if speaker and listener:
+                    shift = interaction.get("shift_magnitude", 0)
+                    influence_score = interaction.get("influence_score", 0.5)
+                    
+                    safe_execute(
+                        self._emotion_contagion_model.process_interaction,
+                        speaker,
+                        listener,
+                        step,
+                        shift,
+                        influence_score,
+                        default_return=False,
+                        log_error=False,
+                    )
+            
+            self._emotion_contagion_model.take_snapshot(step, self._agents)
         
         engagement_rate = len(interactions) / max(1, len(self._agents))
         spread_rate = self._calculate_spread_rate(step)
@@ -404,6 +582,9 @@ class SimulationEngine:
             
             if new_tipping_point and self._state:
                 self._state.add_tipping_point(new_tipping_point)
+                
+                if self._enable_propagation_tracking and self._propagation_tracker:
+                    self._start_tipping_point_tracing(new_tipping_point, step)
         
         step_duration = time.perf_counter() - step_start
         
@@ -433,6 +614,7 @@ class SimulationEngine:
         
         logger.debug(
             f"Step {step} completed: interactions={len(interactions)}, "
+            f"events={events_processed}, "
             f"duration={step_duration:.4f}s, "
             f"tipping_point={'detected' if new_tipping_point else 'none'}"
         )
@@ -676,6 +858,10 @@ class SimulationEngine:
             execution_time_seconds=self._execution_time,
         )
         
+        enhanced_data = self._collect_enhanced_data()
+        if enhanced_data:
+            result.enhanced_data = enhanced_data
+        
         logger.info(
             f"Simulation result: steps={self._state.current_step}, "
             f"tipping_points={len(self._state.detected_tipping_points)}, "
@@ -683,6 +869,154 @@ class SimulationEngine:
         )
         
         return result
+    
+    def _collect_enhanced_data(self) -> Optional[EnhancedSimulationResult]:
+        propagation_paths = []
+        contagion_snapshots = []
+        coupling_summary = {}
+        tipping_point_traces = {}
+        polarization_trend = []
+        
+        if self._enable_propagation_tracking and self._propagation_tracker:
+            propagation_paths = self._propagation_tracker.get_all_paths()
+            
+            for i, tp in enumerate(self._state.detected_tipping_points):
+                trace_report = safe_execute(
+                    self._propagation_tracker.generate_traceback_report,
+                    default_return={},
+                    log_error=False,
+                )
+                if trace_report and "error" not in trace_report:
+                    tipping_point_traces[tp.step] = trace_report
+        
+        if self._enable_emotion_contagion and self._emotion_contagion_model:
+            contagion_snapshots = self._emotion_contagion_model.get_all_snapshots()
+            polarization_trend = self._emotion_contagion_model.get_polarization_trend()
+        
+        if self._enable_event_coupling and self._event_coupling_engine:
+            coupling_summary = self._event_coupling_engine.get_coupling_summary()
+        
+        if not propagation_paths and not contagion_snapshots and not coupling_summary:
+            return None
+        
+        enhanced = EnhancedSimulationResult(
+            base_result=None,
+            propagation_paths=propagation_paths,
+            contagion_snapshots=contagion_snapshots,
+            coupling_summary=coupling_summary,
+            tipping_point_traces=tipping_point_traces,
+            polarization_trend=polarization_trend,
+        )
+        
+        return enhanced
+    
+    def _build_context_for_coupling(self, step: int) -> Dict[str, Any]:
+        context = {
+            "step": step,
+            "opinion_shift": 0.0,
+            "engagement_rate": 0.0,
+            "polarization": 0.0,
+        }
+        
+        if self._state and self._state.snapshots:
+            if len(self._state.snapshots) >= 2:
+                prev_snap = self._state.snapshots[-2]
+                curr_snap = self._state.snapshots[-1]
+                context["opinion_shift"] = curr_snap.average_opinion - prev_snap.average_opinion
+                context["polarization"] = curr_snap.opinion_polarization
+                context["engagement_rate"] = curr_snap.engagement_rate
+            elif len(self._state.snapshots) >= 1:
+                curr_snap = self._state.snapshots[-1]
+                context["polarization"] = curr_snap.opinion_polarization
+                context["engagement_rate"] = curr_snap.engagement_rate
+        
+        return context
+    
+    def _track_event_propagation(self, event: Event, step: int):
+        if not self._enable_propagation_tracking or not self._propagation_tracker:
+            return
+        
+        if len(self._state.detected_tipping_points) == 0:
+            self._propagation_tracker.start_tracking(
+                tipping_point_step=step,
+                source_type=PropagatorType.EVENT,
+                source_id=event.id,
+                source_name=event.title,
+            )
+    
+    def _process_interaction_for_enhanced_features(
+        self,
+        interaction: Dict,
+        step: int,
+    ):
+        if not interaction:
+            return
+        
+        shift_magnitude = interaction.get("shift_magnitude", 0)
+        if shift_magnitude == 0:
+            return
+        
+        if self._enable_propagation_tracking and self._propagation_tracker:
+            speaker = self._find_agent_by_id(interaction.get("speaker_id", ""))
+            listener = self._find_agent_by_id(interaction.get("listener_id", ""))
+            
+            if speaker and listener:
+                old_opinion_val = interaction.get("old_opinion", 0)
+                new_opinion_val = interaction.get("new_opinion", 0)
+                
+                old_opinion = Sentiment.from_value(old_opinion_val)
+                new_opinion = Sentiment.from_value(new_opinion_val)
+                
+                safe_execute(
+                    self._propagation_tracker.track_propagation,
+                    listener,
+                    step,
+                    old_opinion,
+                    new_opinion,
+                    speaker,
+                    "social",
+                    default_return=None,
+                    log_error=False,
+                )
+    
+    def _start_tipping_point_tracing(
+        self,
+        tipping_point: TippingPoint,
+        step: int,
+    ):
+        if not self._enable_propagation_tracking or not self._propagation_tracker:
+            return
+        
+        if tipping_point.trigger_event:
+            source_type = PropagatorType.EVENT
+            source_id = tipping_point.trigger_event.id
+            source_name = tipping_point.trigger_event.title
+        else:
+            source_type = PropagatorType.AGENT
+            source_id = "social_spread"
+            source_name = "Social Spread"
+        
+        self._propagation_tracker.start_tracking(
+            tipping_point_step=step,
+            source_type=source_type,
+            source_id=source_id,
+            source_name=source_name,
+        )
+        
+        logger.info(
+            f"Started tipping point tracing at step {step}, "
+            f"source: {source_name}"
+        )
+    
+    def _find_agent_by_id(self, agent_id: str) -> Optional[Agent]:
+        if not agent_id:
+            return None
+        
+        for agent in self._agents:
+            if agent.id == agent_id:
+                return agent
+        
+        return None
     
     def _complete_simulation(self):
         if self._state:
@@ -788,6 +1122,14 @@ def create_simulation_engine(
     max_steps: Optional[int] = None,
     seed: Optional[int] = None,
     context: Optional[SimulationContext] = None,
+    
+    propagation_tracker: Optional[PropagationTracker] = None,
+    event_coupling_engine: Optional[EventCouplingEngine] = None,
+    emotion_contagion_model: Optional[EmotionContagionModel] = None,
+    
+    enable_propagation_tracking: bool = True,
+    enable_event_coupling: bool = False,
+    enable_emotion_contagion: bool = True,
 ) -> SimulationEngine:
     if seed is not None:
         SeedManager.reset_global(seed)
@@ -796,6 +1138,14 @@ def create_simulation_engine(
     return factory.create_engine(
         num_agents=num_agents,
         max_steps=max_steps,
+        
+        propagation_tracker=propagation_tracker,
+        event_coupling_engine=event_coupling_engine,
+        emotion_contagion_model=emotion_contagion_model,
+        
+        enable_propagation_tracking=enable_propagation_tracking,
+        enable_event_coupling=enable_event_coupling,
+        enable_emotion_contagion=enable_emotion_contagion,
     )
 
 
@@ -805,11 +1155,19 @@ def run_simulation(
     events: Optional[List[Event]] = None,
     progress_callback: Optional[Callable] = None,
     seed: Optional[int] = None,
+    
+    enable_propagation_tracking: bool = True,
+    enable_event_coupling: bool = False,
+    enable_emotion_contagion: bool = True,
 ) -> SimulationResult:
     engine = create_simulation_engine(
         num_agents=num_agents,
         max_steps=max_steps,
         seed=seed,
+        
+        enable_propagation_tracking=enable_propagation_tracking,
+        enable_event_coupling=enable_event_coupling,
+        enable_emotion_contagion=enable_emotion_contagion,
     )
     
     engine.setup(initial_events=events)
@@ -826,11 +1184,19 @@ async def run_simulation_async(
     events: Optional[List[Event]] = None,
     progress_callback: Optional[Callable] = None,
     seed: Optional[int] = None,
+    
+    enable_propagation_tracking: bool = True,
+    enable_event_coupling: bool = False,
+    enable_emotion_contagion: bool = True,
 ) -> SimulationResult:
     engine = create_simulation_engine(
         num_agents=num_agents,
         max_steps=max_steps,
         seed=seed,
+        
+        enable_propagation_tracking=enable_propagation_tracking,
+        enable_event_coupling=enable_event_coupling,
+        enable_emotion_contagion=enable_emotion_contagion,
     )
     
     engine.setup(initial_events=events)
